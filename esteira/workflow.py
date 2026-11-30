@@ -12,12 +12,24 @@ from google.adk.events.request_input import RequestInput
 from google.adk.workflow import START, FunctionNode, JoinNode, Workflow
 from google.genai import types
 
+from esteira import registro
 from esteira.agente import interpretar
 from esteira.diretorio import consultar
 from esteira.politica import Acesso, calcular_acessos, gerar_email
 from esteira.sistemas import URL_SISTEMAS, ClienteSistemas, FalhaSistema
 
 SISTEMAS = ("email", "github", "chat", "nuvem")
+
+
+def _anotador(ctx: Context, chamadas: list[dict[str, Any]]):
+    """Guarda cada chamada HTTP na saída do ramo e na trilha do pedido."""
+
+    async def anotar(chamada: dict[str, Any]) -> None:
+        item = {"sistema": chamada["caminho"].split("/")[1], **chamada}
+        chamadas.append(item)
+        await registro.registrar_async(ctx.session.id, "chamada_sistema", item)
+
+    return anotar
 
 
 def _texto(node_input: Any) -> str:
@@ -80,16 +92,19 @@ async def conferir(ctx: Context, node_input: dict[str, Any]) -> AsyncGenerator[E
         else:
             perguntas.append(f"Qual é o nível de {quem} (júnior, pleno ou sênior)?")
 
+    await registro.registrar_async(ctx.session.id, "pedido_extraido", {"extraido": node_input, "conferido": pedido})
     if perguntas:
         yield Event(output={"mensagem": " ".join(perguntas)}, route="perguntar")
         return
     ctx.state["pedido"] = pedido
+    await registro.registrar_async(ctx.session.id, "pedido_estruturado", pedido)
     yield Event(output=pedido, route=tipo)
 
 
 async def perguntar_rh(ctx: Context, node_input: dict[str, Any]) -> AsyncGenerator[RequestInput, None]:
     """Pausa e pergunta ao RH. A resposta vira a entrada de preparar_entrada (volta ao agente)."""
     ctx.state["pergunta"] = node_input["mensagem"]
+    await registro.registrar_async(ctx.session.id, "pergunta_rh", {"mensagem": node_input["mensagem"]})
     yield RequestInput(
         interrupt_id=f"rh-{len(ctx.state['textos'])}",  # único por volta do laço
         message=node_input["mensagem"],
@@ -106,16 +121,22 @@ def aplicar_politica(ctx: Context, pedido: dict[str, Any]) -> dict[str, Any]:
     return {"email": email, "acessos": acessos}
 
 
+async def _registrar_resultados(ctx: Context, resultados: list[dict[str, Any]]) -> None:
+    for resultado in resultados:
+        await registro.registrar_async(ctx.session.id, "acesso", resultado)
+
+
 def ramo_do_sistema(sistema: str) -> FunctionNode:
     """Um nó por sistema: cria os acessos não sensíveis daquele sistema."""
 
-    async def provisionar(email: str, acessos: list[Acesso]) -> dict[str, Any]:
+    async def provisionar(ctx: Context, email: str, acessos: list[Acesso]) -> dict[str, Any]:
         chamadas: list[dict[str, Any]] = []
         meus = [a for a in acessos if a["sistema"] == sistema and not a["sensivel"]]
         async with httpx.AsyncClient(base_url=URL_SISTEMAS) as http:
-            cliente = ClienteSistemas(http, lambda c: chamadas.append({"sistema": sistema, **c}))
+            cliente = ClienteSistemas(http, _anotador(ctx, chamadas))
             try:
                 resultados = await asyncio.gather(*(cliente.garantir(email, a) for a in meus))
+                await _registrar_resultados(ctx, resultados)
                 return {"sistema": sistema, "resultados": resultados, "chamadas": chamadas, "falha": None}
             except FalhaSistema as erro:
                 return {"sistema": sistema, "resultados": [], "chamadas": chamadas, "falha": str(erro)}
@@ -123,17 +144,60 @@ def ramo_do_sistema(sistema: str) -> FunctionNode:
     return FunctionNode(func=provisionar, name=sistema)
 
 
-def concluir(ctx: Context, node_input: dict[str, Any]) -> dict[str, Any]:
+async def aprovar_sensiveis(
+    ctx: Context, email: str, acessos: list[Acesso], gestor: dict[str, Any]
+) -> AsyncGenerator[Any, None]:
+    """Quinto ramo: espera o gestor do time e só então cria os sensíveis.
+
+    A pausa vale só para este ramo; os quatro sistemas seguem com os não sensíveis.
+    """
+    sensiveis = [a for a in acessos if a["sensivel"]]
+    vazio = {"sistema": "aprovacao", "resultados": [], "chamadas": [], "falha": None}
+    if not sensiveis:
+        yield {**vazio, "decisao": None}
+        return
+    resposta = ctx.resume_inputs.get("aprovacao")
+    if resposta is None:
+        yield RequestInput(
+            interrupt_id="aprovacao",
+            message=f"{gestor['nome']}, aprova os acessos sensíveis de {email}?",
+            payload={
+                "tipo": "aprovacao",
+                "gestor": gestor,
+                "sensiveis": [{"sistema": a["sistema"], "recurso": a["recurso"]} for a in sensiveis],
+            },
+        )
+        return
+    aprovado = resposta.get("aprovado") is True
+    ctx.state["decisao_gestor"] = {"gestor": gestor["nome"], "aprovado": aprovado}
+    await registro.registrar_async(ctx.session.id, "decisao_gestor", {"gestor": gestor, "aprovado": aprovado, "resposta": resposta})
+    if not aprovado:
+        yield {**vazio, "decisao": False}
+        return
+    chamadas: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(base_url=URL_SISTEMAS) as http:
+        cliente = ClienteSistemas(http, _anotador(ctx, chamadas))
+        try:
+            resultados = await asyncio.gather(*(cliente.garantir(email, a) for a in sensiveis))
+            await _registrar_resultados(ctx, resultados)
+            yield {**vazio, "resultados": resultados, "chamadas": chamadas, "decisao": True}
+        except FalhaSistema as erro:
+            yield {**vazio, "chamadas": chamadas, "falha": str(erro), "decisao": True}
+
+
+async def concluir(ctx: Context, node_input: dict[str, Any]) -> dict[str, Any]:
     """Junta o resultado dos ramos e decide a situação do pedido."""
-    ramos = [node_input[s] for s in SISTEMAS]
+    ramos = list(node_input.values())
     falhas = [r["falha"] for r in ramos if r["falha"]]
     criados = [{"sistema": x["sistema"], "recurso": x["recurso"]} for r in ramos for x in r["resultados"]]
     ctx.state["situacao"] = "falhou" if falhas else "concluido"
     ctx.state["criados"] = criados
+    await registro.registrar_async(ctx.session.id, "conclusao", {"situacao": ctx.state["situacao"], "criados": criados, "falhas": falhas})
     return {"situacao": ctx.state["situacao"], "criados": criados, "falhas": falhas}
 
 
 juncao = JoinNode(name="juncao")
+aprovacao = FunctionNode(func=aprovar_sensiveis, name="aprovacao", rerun_on_resume=True)
 
 workflow = Workflow(
     name="esteira",
@@ -141,6 +205,6 @@ workflow = Workflow(
         (START, preparar_entrada, interpretar, conferir),
         (conferir, {"perguntar": perguntar_rh, "admissao": aplicar_politica}),
         (perguntar_rh, preparar_entrada),
-        (aplicar_politica, tuple(ramo_do_sistema(s) for s in SISTEMAS), juncao, concluir),
+        (aplicar_politica, (*(ramo_do_sistema(s) for s in SISTEMAS), aprovacao), juncao, concluir),
     ],
 )

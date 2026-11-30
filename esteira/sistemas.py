@@ -10,6 +10,7 @@ Assim, uma chamada que gravou e respondeu erro (504) é descoberta na tentativa 
 """
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
@@ -22,7 +23,7 @@ URL_SISTEMAS = "http://localhost:8100"
 TENTATIVAS = 5
 ESPERAS_S = (0.5, 1, 2, 4)  # entre a 1ª e a 2ª tentativa, a 2ª e a 3ª, e assim por diante
 
-Registro = Callable[[dict[str, Any]], None]
+Registro = Callable[[dict[str, Any]], None | Awaitable[None]]
 
 
 class FalhaTransitoria(Exception):
@@ -42,14 +43,19 @@ class ClienteSistemas:
         self.http = http
         self.registrar = registrar  # recebe cada chamada HTTP, para a trilha do pedido
 
+    async def _anotar(self, chamada: dict[str, Any]) -> None:
+        resultado = self.registrar(chamada)
+        if inspect.isawaitable(resultado):
+            await resultado
+
     async def _chamar(self, metodo: str, caminho: str, aceitos: set[int], **kwargs: Any) -> httpx.Response:
         item = {"horario": agora(), "metodo": metodo, "caminho": caminho}
         try:
             resposta = await self.http.request(metodo, caminho, **kwargs)
         except httpx.TransportError as erro:
-            self.registrar({**item, "erro": type(erro).__name__})
+            await self._anotar({**item, "erro": type(erro).__name__})
             raise FalhaTransitoria(f"{metodo} {caminho}: {type(erro).__name__}") from erro
-        self.registrar({**item, "status": resposta.status_code})
+        await self._anotar({**item, "status": resposta.status_code})
         if resposta.status_code in aceitos:
             return resposta
         if resposta.status_code in (503, 504):

@@ -15,7 +15,7 @@ from google.genai import types
 from esteira import registro
 from esteira.agente import interpretar
 from esteira.diretorio import consultar
-from esteira.politica import Acesso, calcular_acessos, gerar_email
+from esteira.politica import Acesso, calcular_acessos, gerar_email, recursos_da_politica
 from esteira.sistemas import URL_SISTEMAS, ClienteSistemas, FalhaSistema
 
 SISTEMAS = ("email", "github", "chat", "nuvem")
@@ -196,15 +196,54 @@ async def concluir(ctx: Context, node_input: dict[str, Any]) -> dict[str, Any]:
     return {"situacao": ctx.state["situacao"], "criados": criados, "falhas": falhas}
 
 
+def ramo_de_revogacao(sistema: str) -> FunctionNode:
+    """Um nó por sistema no desligamento: tira tudo da pessoa, inclusive os sensíveis.
+
+    GitHub e chat não têm consulta "tudo desta pessoa", então o ramo percorre os times
+    e os canais que aparecem na política.
+    """
+
+    async def revogar(ctx: Context, email: str) -> dict[str, Any]:
+        chamadas: list[dict[str, Any]] = []
+        recursos = recursos_da_politica()
+        alvos = {"github": recursos["times_github"], "chat": recursos["canais"]}.get(sistema, [None])
+        async with httpx.AsyncClient(base_url=URL_SISTEMAS) as http:
+            cliente = ClienteSistemas(http, _anotador(ctx, chamadas))
+            try:
+                listas = await asyncio.gather(*(cliente.revogar(email, sistema, alvo) for alvo in alvos))
+            except FalhaSistema as erro:
+                return {"sistema": sistema, "revogados": [], "chamadas": chamadas, "falha": str(erro)}
+        revogados = [item for lista in listas for item in lista]
+        for item in revogados:
+            await registro.registrar_async(ctx.session.id, "acesso_revogado", item)
+        return {"sistema": sistema, "revogados": revogados, "chamadas": chamadas, "falha": None}
+
+    return FunctionNode(func=revogar, name=f"revogar_{sistema}")
+
+
+async def concluir_desligamento(ctx: Context, node_input: dict[str, Any]) -> dict[str, Any]:
+    ramos = list(node_input.values())
+    falhas = [r["falha"] for r in ramos if r["falha"]]
+    revogados = [item for r in ramos for item in r["revogados"]]
+    ctx.state["situacao"] = "falhou" if falhas else "concluido"
+    ctx.state["revogados"] = revogados
+    await registro.registrar_async(ctx.session.id, "conclusao", {"situacao": ctx.state["situacao"], "revogados": revogados, "falhas": falhas})
+    return {"situacao": ctx.state["situacao"], "revogados": revogados, "falhas": falhas}
+
+
 juncao = JoinNode(name="juncao")
+juncao_desligamento = JoinNode(name="juncao_desligamento")
 aprovacao = FunctionNode(func=aprovar_sensiveis, name="aprovacao", rerun_on_resume=True)
+
+ramos_desligamento = tuple(ramo_de_revogacao(s) for s in SISTEMAS)
 
 workflow = Workflow(
     name="esteira",
     edges=[
         (START, preparar_entrada, interpretar, conferir),
-        (conferir, {"perguntar": perguntar_rh, "admissao": aplicar_politica}),
+        (conferir, {"perguntar": perguntar_rh, "admissao": aplicar_politica, "desligamento": ramos_desligamento}),
         (perguntar_rh, preparar_entrada),
         (aplicar_politica, (*(ramo_do_sistema(s) for s in SISTEMAS), aprovacao), juncao, concluir),
+        (ramos_desligamento, juncao_desligamento, concluir_desligamento),
     ],
 )

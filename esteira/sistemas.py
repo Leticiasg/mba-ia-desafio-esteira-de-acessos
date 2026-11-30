@@ -3,6 +3,7 @@
 Cada operação pode ser repetida inteira quantas vezes for preciso:
 - e-mail: 409 na criação e 404 na remoção querem dizer que o estado já é o desejado;
 - GitHub: PUT e DELETE já são idempotentes;
+- na revogação, e-mail, GitHub e chat consultam antes e só removem o que a pessoa tem;
 - chat: consulta o canal antes e manda Idempotency-Key fixa por pessoa e canal;
 - nuvem: não tem chave de idempotência, então consulta as atribuições da pessoa
   antes de cada tentativa e só cria o papel que ainda não está lá.
@@ -62,7 +63,7 @@ class ClienteSistemas:
             raise FalhaTransitoria(f"{metodo} {caminho} respondeu {resposta.status_code}")
         raise FalhaSistema(f"{metodo} {caminho} respondeu {resposta.status_code}")
 
-    async def _repetir(self, operacao: Callable[[], Awaitable[str]]) -> str:
+    async def _repetir(self, operacao: Callable[[], Awaitable[Any]]) -> Any:
         for tentativa in range(TENTATIVAS):
             try:
                 return await operacao()
@@ -104,32 +105,39 @@ class ClienteSistemas:
         operacoes = {"email": email_, "github": github, "chat": chat, "nuvem": nuvem}
         return {"sistema": sistema, "recurso": recurso, "resultado": await self._repetir(operacoes[sistema])}
 
-    async def revogar(self, email: str, sistema: str, recurso: str | None = None) -> dict[str, Any]:
-        """Tira o acesso da pessoa. Na nuvem, remove todas as atribuições dela (recurso ignorado)."""
+    async def revogar(self, email: str, sistema: str, recurso: str | None = None) -> list[dict[str, str]]:
+        """Tira o acesso da pessoa e devolve o que foi revogado (sistema e recurso).
 
-        async def email_() -> str:
-            r = await self._chamar("DELETE", f"/email/contas/{email}", {204, 404})
-            return "revogado" if r.status_code == 204 else "nao_existia"
+        E-mail, GitHub e chat consultam antes e só removem se a pessoa está lá; na nuvem, remove todas as
+        atribuições da pessoa (recurso ignorado). Uma remoção tentada que gravou e respondeu erro
+        aparece como ausente na tentativa seguinte e conta como revogada.
+        """
+        tentados: set[str] = set()
 
-        async def github() -> str:
-            await self._chamar("DELETE", f"/github/times/{recurso}/membros/{email}", {204})
-            return "revogado"
+        async def email_() -> None:
+            r = await self._chamar("GET", "/email/contas", {200})
+            if email in r.json()["contas"]:
+                tentados.add(email)
+                await self._chamar("DELETE", f"/email/contas/{email}", {204, 404})
 
-        async def chat() -> str:
-            await self._chamar("DELETE", f"/chat/canais/{recurso}/membros/{email}", {204})
-            return "revogado"
+        async def github() -> None:
+            r = await self._chamar("GET", f"/github/times/{recurso}/membros", {200})
+            if email in r.json()["membros"]:
+                tentados.add(recurso)
+                await self._chamar("DELETE", f"/github/times/{recurso}/membros/{email}", {204})
 
-        removidos: list[str] = []
+        async def chat() -> None:
+            r = await self._chamar("GET", f"/chat/canais/{recurso}/membros", {200})
+            if any(reg["email"] == email for reg in r.json()["registros"]):
+                tentados.add(recurso)
+                await self._chamar("DELETE", f"/chat/canais/{recurso}/membros/{email}", {204})
 
-        async def nuvem() -> str:
+        async def nuvem() -> None:
             r = await self._chamar("GET", "/nuvem/papeis", {200}, params={"email": email})
             for atribuicao in r.json()["atribuicoes"]:
+                tentados.add(atribuicao["papel"])
                 await self._chamar("DELETE", f"/nuvem/papeis/{atribuicao['id']}", {204, 404})
-                removidos.append(atribuicao["papel"])
-            return "revogado" if removidos else "nao_existia"
 
         operacoes = {"email": email_, "github": github, "chat": chat, "nuvem": nuvem}
-        resultado = await self._repetir(operacoes[sistema])
-        if sistema == "nuvem":
-            return {"sistema": sistema, "recurso": sorted(set(removidos)), "resultado": resultado}
-        return {"sistema": sistema, "recurso": recurso or email, "resultado": resultado}
+        await self._repetir(operacoes[sistema])
+        return [{"sistema": sistema, "recurso": r} for r in sorted(tentados)]

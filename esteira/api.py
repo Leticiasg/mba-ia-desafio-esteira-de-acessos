@@ -17,7 +17,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from esteira import registro
-from esteira.workflow import workflow
+from esteira.workflow import SISTEMAS, workflow
 
 APP, USUARIO = "esteira", "rh"
 estado: dict[str, Any] = {}
@@ -66,9 +66,11 @@ async def executar(pedido_id: str, mensagem: types.Content, id_anterior: str | N
 
     sessao = await estado["sessoes"].get_session(app_name=APP, user_id=USUARIO, session_id=pedido_id)
     st = sessao.state
+    # Antes de concluir (esperando o gestor), os criados vêm dos ramos de sistema que já terminaram.
+    parciais = [item for s in SISTEMAS for item in st.get(f"criados_{s}", [])]
     campos: dict[str, Any] = {
-        "pedido": st.get("pedido") or st.get("extraido"),
-        "acessos": {"criados": st.get("criados", []), "revogados": st.get("revogados", [])},
+        "pedido": st.get("pedido"),
+        "acessos": {"criados": st.get("criados", parciais), "revogados": st.get("revogados", [])},
         "pendencia": None,
         "interrupt_id": None,
     }

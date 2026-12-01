@@ -63,13 +63,17 @@ async def conferir(ctx: Context, node_input: dict[str, Any]) -> AsyncGenerator[E
     if not pessoa:
         perguntas.append("Qual é o nome completo da pessoa?")
 
+    # Só entra no pedido o que foi conferido; o resto fica null até o RH responder.
     pedido: dict[str, Any] = {"tipo": tipo, "pessoa": pessoa}
+    if tipo == "admissao":
+        pedido.update(time=None, cargo=None, nivel=None)
     if tipo == "desligamento" and pessoa:
         colaborador = await consultar("consultar_colaborador", nome_ou_email=pessoa)
         if colaborador.get("encontrado") and colaborador.get("situacao") == "ativo":
             pedido["pessoa"] = colaborador["nome"]
             ctx.state["email"] = colaborador["email"]
         else:
+            pedido["pessoa"] = None
             perguntas.append(f"{pessoa} não aparece como colaborador ativo no diretório. Quem deve ser desligado?")
     elif tipo == "admissao":
         time = node_input.get("time")
@@ -93,10 +97,10 @@ async def conferir(ctx: Context, node_input: dict[str, Any]) -> AsyncGenerator[E
             perguntas.append(f"Qual é o nível de {quem} (júnior, pleno ou sênior)?")
 
     await registro.registrar_async(ctx.session.id, "pedido_extraido", {"extraido": node_input, "conferido": pedido})
+    ctx.state["pedido"] = pedido
     if perguntas:
         yield Event(output={"mensagem": " ".join(perguntas)}, route="perguntar")
         return
-    ctx.state["pedido"] = pedido
     await registro.registrar_async(ctx.session.id, "pedido_estruturado", pedido)
     yield Event(output=pedido, route=tipo)
 
@@ -137,6 +141,8 @@ def ramo_do_sistema(sistema: str) -> FunctionNode:
             try:
                 resultados = await asyncio.gather(*(cliente.garantir(email, a) for a in meus))
                 await _registrar_resultados(ctx, resultados)
+                # Uma chave por sistema, porque os ramos rodam juntos; a API usa enquanto o gestor não responde.
+                ctx.state[f"criados_{sistema}"] = [{"sistema": r["sistema"], "recurso": r["recurso"]} for r in resultados]
                 return {"sistema": sistema, "resultados": resultados, "chamadas": chamadas, "falha": None}
             except FalhaSistema as erro:
                 return {"sistema": sistema, "resultados": [], "chamadas": chamadas, "falha": str(erro)}
